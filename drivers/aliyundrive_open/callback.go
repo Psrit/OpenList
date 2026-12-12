@@ -1,6 +1,7 @@
 package aliyundrive_open
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ const (
 	callbackRequestAttempts    = 3
 	callbackRetryBaseDelay     = 200 * time.Millisecond
 	callbackErrorBodyLimit     = 64 << 10
+	callbackChunkSize          = 1 << 20
 )
 
 var callbackLimiters = struct {
@@ -171,43 +173,141 @@ func (d *AliyundriveOpen) callbackRegistration() *callbackRegistration {
 
 func (d *AliyundriveOpen) callbackRangeReader(url string, size int64) stream.RangeReaderFunc {
 	return func(ctx context.Context, requested http_range.Range) (io.ReadCloser, error) {
-		if requested.Length < 0 || requested.Start+requested.Length > size {
-			requested.Length = size - requested.Start
+		available := size - requested.Start
+		if requested.Start < 0 || available < 0 {
+			return nil, http_range.ErrNoOverlap
 		}
-		for attempt := 0; attempt < callbackRequestAttempts; attempt++ {
-			permit, err := d.callbackRegistration().acquire(ctx)
-			if err != nil {
-				return nil, err
-			}
-			body, retry, err := openCallbackRange(ctx, url, size, requested)
-			if !retry && err == nil {
-				return newCallbackBody(ctx, body, permit.release), nil
-			}
-			permit.release()
-			if !retry {
-				return nil, err
-			}
-			if attempt+1 == callbackRequestAttempts {
-				return nil, errs.NewErr(errs.TemporaryCapacity, "Aliyun callback concurrency limit rejected %d attempts", callbackRequestAttempts)
-			}
-			delay := callbackRetryBaseDelay << attempt
-			delay += time.Duration(rand.Int64N(int64(delay / 2)))
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, ctx.Err()
-			case <-timer.C:
-			}
+		if requested.Length < 0 || requested.Length > available {
+			requested.Length = available
 		}
-		return nil, errs.NewErr(errs.TemporaryCapacity, "callback attempts exhausted")
+		if requested.Length == 0 {
+			return io.NopCloser(bytes.NewReader(nil)), nil
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		reader := &callbackChunks{
+			driver: d, ctx: ctx, cancel: cancel, url: url, size: size, remaining: requested,
+		}
+		fallback, err := reader.fill(true)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		reader.fallback = fallback
+		return reader, nil
 	}
 }
 
-func openCallbackRange(ctx context.Context, url string, size int64, requested http_range.Range) (io.ReadCloser, bool, error) {
+// Buffer one upstream range at a time so a paused downstream response can
+// coexist with a seek or probe even when the provider only permits one request.
+type callbackChunks struct {
+	driver    *AliyundriveOpen
+	ctx       context.Context
+	cancel    context.CancelFunc
+	url       string
+	size      int64
+	remaining http_range.Range
+	buffer    []byte
+	pending   bytes.Reader
+	fallback  io.ReadCloser
+}
+
+func (r *callbackChunks) fill(first bool) (io.ReadCloser, error) {
+	chunk := http_range.Range{Start: r.remaining.Start, Length: min(r.remaining.Length, callbackChunkSize)}
+	response, err := r.driver.requestCallbackRange(r.ctx, r.url, chunk)
+	if err != nil {
+		return nil, err
+	}
+	contentRange := response.Header.Get("Content-Range")
+	if contentRange != chunk.ContentRange(r.size) {
+		// A server returning the whole file can still use the original streaming
+		// path. Never repeatedly skip the prefix when it ignores Range.
+		if first && response.StatusCode == http.StatusOK && contentRange == "" {
+			body, err := anet.GetRangedHttpReader(response.Body, r.remaining.Start, r.remaining.Length)
+			if err != nil {
+				_ = response.Body.Close()
+			}
+			return body, err
+		}
+		_ = response.Body.Close()
+		return nil, anet.HttpStatusCodeError(http.StatusBadGateway)
+	}
+	if r.buffer == nil {
+		r.buffer = make([]byte, chunk.Length)
+	}
+	data := r.buffer[:chunk.Length]
+	_, err = io.ReadFull(response.Body, data)
+	closeErr := response.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read Aliyun callback range: %w: %w", anet.HttpStatusCodeError(http.StatusBadGateway), err)
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	r.pending.Reset(data)
+	r.remaining.Start += chunk.Length
+	r.remaining.Length -= chunk.Length
+	return nil, nil
+}
+
+func (r *callbackChunks) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r.fallback != nil {
+		return r.fallback.Read(p)
+	}
+	if len(p) != 0 && r.pending.Len() == 0 && r.remaining.Length != 0 {
+		if _, err := r.fill(false); err != nil {
+			return 0, err
+		}
+	}
+	return r.pending.Read(p)
+}
+
+func (r *callbackChunks) Close() error {
+	r.cancel()
+	if r.fallback != nil {
+		return r.fallback.Close()
+	}
+	return nil
+}
+
+func (d *AliyundriveOpen) requestCallbackRange(ctx context.Context, url string, requested http_range.Range) (*http.Response, error) {
+	for attempt := 0; attempt < callbackRequestAttempts; attempt++ {
+		permit, err := d.callbackRegistration().acquire(ctx)
+		if err != nil {
+			return nil, err
+		}
+		response, retry, err := openCallbackRange(ctx, url, requested)
+		if !retry && err == nil {
+			response.Body = newCallbackBody(ctx, response.Body, permit.release)
+			return response, nil
+		}
+		permit.release()
+		if !retry {
+			return nil, err
+		}
+		if attempt+1 == callbackRequestAttempts {
+			break
+		}
+		delay := callbackRetryBaseDelay << attempt
+		delay += time.Duration(rand.Int64N(int64(delay / 2)))
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, errs.NewErr(errs.TemporaryCapacity, "Aliyun callback concurrency limit rejected %d attempts", callbackRequestAttempts)
+}
+
+func openCallbackRange(ctx context.Context, url string, requested http_range.Range) (*http.Response, bool, error) {
 	requestHeader, _ := ctx.Value(conf.RequestHeaderKey).(http.Header)
 	header := anet.ProcessHeader(requestHeader, nil)
 	header = http_range.ApplyRangeToHttpHeader(requested, header)
+	header.Set("Accept-Encoding", "identity")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, false, fmt.Errorf("create Aliyun callback request: %w", err)
@@ -229,29 +329,13 @@ func openCallbackRange(ctx context.Context, url string, size int64, requested ht
 		message := strings.ReplaceAll(strings.TrimSpace(string(body)), url, "<redacted>")
 		return nil, false, fmt.Errorf("Aliyun callback request failed: %w; response: %s", anet.HttpStatusCodeError(response.StatusCode), message)
 	}
-	if requested.Start == 0 && requested.Length == size || response.StatusCode == http.StatusPartialContent || callbackContentRangeStartsAt(response.Header, requested.Start) {
-		return response.Body, false, nil
-	}
-	if response.StatusCode == http.StatusOK {
-		body, rangeErr := anet.GetRangedHttpReader(response.Body, requested.Start, requested.Length)
-		if rangeErr != nil {
-			response.Body.Close()
-			return nil, false, rangeErr
-		}
-		return body, false, nil
-	}
-	return response.Body, false, nil
+	return response, false, nil
 }
 
 func isCallbackCapacityRejection(status int, body []byte) bool {
 	return status == http.StatusForbidden &&
 		strings.Contains(string(body), "RequestDeniedByCallback") &&
 		strings.Contains(string(body), "ExceedMaxConcurrency")
-}
-
-func callbackContentRangeStartsAt(header http.Header, offset int64) bool {
-	start, _, err := http_range.ParseContentRange(header.Get("Content-Range"))
-	return err == nil && start == offset
 }
 
 type callbackBody struct {

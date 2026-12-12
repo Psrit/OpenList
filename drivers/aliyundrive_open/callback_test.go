@@ -1,12 +1,14 @@
 package aliyundrive_open
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	anet "github.com/OpenListTeam/OpenList/v4/internal/net"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
 )
@@ -87,7 +90,7 @@ func TestCallbackRangeHoldsPermitUntilBodyClose(t *testing.T) {
 	registration := registerCallbackLimiter(t.Name(), 1)
 	t.Cleanup(registration.unregister)
 	d := &AliyundriveOpen{callback: registration}
-	body, err := d.callbackRangeReader(server.URL, 1).RangeRead(t.Context(), http_range.Range{Length: 1})
+	response, err := d.requestCallbackRange(t.Context(), server.URL, http_range.Range{Length: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +100,7 @@ func TestCallbackRangeHoldsPermitUntilBodyClose(t *testing.T) {
 	if active != 1 {
 		t.Fatalf("active callback bodies = %d, want 1", active)
 	}
-	if err := body.Close(); err != nil {
+	if err := response.Body.Close(); err != nil {
 		t.Fatal(err)
 	}
 	registration.limiter.mu.Lock()
@@ -105,6 +108,94 @@ func TestCallbackRangeHoldsPermitUntilBodyClose(t *testing.T) {
 	registration.limiter.mu.Unlock()
 	if active != 0 {
 		t.Fatalf("active callback bodies after Close = %d, want 0", active)
+	}
+}
+
+func TestCallbackRangeAllowsResumeWhilePlaybackIsOpen(t *testing.T) {
+	content := append(bytes.Repeat([]byte{'a'}, callbackChunkSize),
+		bytes.Repeat([]byte{'b'}, callbackChunkSize)...)
+	content = append(content, []byte("resume")...)
+	ranges := make(chan string, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ranges <- r.Header.Get("Range")
+		http.ServeContent(w, r, "file.mp4", time.Time{}, bytes.NewReader(content))
+	}))
+	defer server.Close()
+	registration := registerCallbackLimiter(t.Name(), 1)
+	t.Cleanup(registration.unregister)
+	d := &AliyundriveOpen{callback: registration}
+	size := int64(len(content))
+	source := d.callbackRangeReader(server.URL, size)
+	held, err := source.RangeRead(t.Context(), http_range.Range{Length: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	registration.limiter.mu.Lock()
+	active := registration.limiter.active
+	registration.limiter.mu.Unlock()
+	if active != 0 {
+		t.Fatalf("paused downstream retains %d upstream permits", active)
+	}
+	tail := http_range.Range{Start: size - 6, Length: 6}
+	req := httptest.NewRequest(http.MethodGet, "/dav/file.mp4", nil).WithContext(t.Context())
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", tail.Start))
+	recorder := httptest.NewRecorder()
+	if err := anet.ServeHTTP(recorder, req, "file.mp4", time.Time{}, size, source); err != nil {
+		t.Fatal(err)
+	}
+	if recorder.Code != http.StatusPartialContent || recorder.Header().Get("Content-Range") != tail.ContentRange(size) || recorder.Body.String() != "resume" {
+		t.Fatalf("tail response: HTTP %d, headers %v, body %q", recorder.Code, recorder.Header(), recorder.Body.String())
+	}
+	if got, err := io.ReadAll(held); err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("playback read %d bytes, err %v", len(got), err)
+	}
+	var gotRanges []string
+	for len(ranges) > 0 {
+		gotRanges = append(gotRanges, <-ranges)
+	}
+	want := []string{"bytes=0-1048575", "bytes=2097152-2097157", "bytes=1048576-2097151", "bytes=2097152-2097157"}
+	if !reflect.DeepEqual(gotRanges, want) {
+		t.Fatalf("upstream ranges = %v, want %v", gotRanges, want)
+	}
+
+	canceled, err := source.RangeRead(t.Context(), http_range.Range{Length: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-ranges // The first chunk was fetched before RangeRead returned.
+	if err := canceled.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := canceled.Read(make([]byte, 1)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("read after close = %v, want context.Canceled", err)
+	}
+	if len(ranges) != 0 {
+		t.Fatal("read after close fetched another chunk")
+	}
+}
+
+func TestCallbackRangeStreamsWhenProviderIgnoresRange(t *testing.T) {
+	content := bytes.Repeat([]byte("0123456789"), callbackChunkSize/5)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write(content)
+	}))
+	defer server.Close()
+	registration := registerCallbackLimiter(t.Name(), 1)
+	t.Cleanup(registration.unregister)
+	d := &AliyundriveOpen{callback: registration}
+	body, err := d.callbackRangeReader(server.URL, int64(len(content))).RangeRead(t.Context(), http_range.Range{Start: 3, Length: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	if got, err := io.ReadAll(body); err != nil || !bytes.Equal(got, content[3:]) {
+		t.Fatalf("fallback read %d bytes, err %v", len(got), err)
+	}
+	if count := requests.Load(); count != 1 {
+		t.Fatalf("fallback made %d requests, want 1", count)
 	}
 }
 
