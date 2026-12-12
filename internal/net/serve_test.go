@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
 )
 
@@ -123,6 +124,34 @@ func TestServeHTTPClosesBodyReturnedWithOpenError(t *testing.T) {
 		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusServiceUnavailable)
 	}
 	assertRangeLifecycle(t, source, []string{"open:0", "close:0"}, []int{1})
+}
+
+func TestServeHTTPDistinguishesCapacityFromUnsatisfiableRange(t *testing.T) {
+	for _, tt := range []struct {
+		name, requested string
+		status          int
+		retryAfter      string
+		contentRange    string
+	}{
+		{"full", "", http.StatusServiceUnavailable, "1", ""},
+		{"satisfiable", "bytes=2-", http.StatusServiceUnavailable, "1", ""},
+		{"unsatisfiable", "bytes=3-", http.StatusRequestedRangeNotSatisfiable, "", "bytes */3"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := newSequentialRangeSource("abc")
+			source.openErr = errs.NewErr(errs.TemporaryCapacity, "waiting for callback admission")
+			request := httptest.NewRequest(http.MethodGet, "/file", nil)
+			request.Header.Set("Range", tt.requested)
+			recorder := httptest.NewRecorder()
+			if err := ServeHTTP(recorder, request, "file.txt", time.Time{}, 3, source); err != nil {
+				t.Fatal(err)
+			}
+			if recorder.Code != tt.status || recorder.Header().Get("Retry-After") != tt.retryAfter ||
+				recorder.Header().Get("Content-Range") != tt.contentRange {
+				t.Fatalf("got HTTP %d, headers %v", recorder.Code, recorder.Header())
+			}
+		})
+	}
 }
 
 func TestServeHTTPStopsMultipartAfterRangeCloseFailure(t *testing.T) {
